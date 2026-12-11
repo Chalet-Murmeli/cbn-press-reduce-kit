@@ -196,3 +196,51 @@ class PressAccumService:
             recipe_version=new_recipe.version,
             cumulative_samples=state.cumulative_samples,
         )
+
+    @staticmethod
+    def baseline_handover_bias(
+        previous: SynthesisRecipe,
+        weights: Sequence[float],
+        bias: float,
+        next_recipe: SynthesisRecipe,
+    ) -> float:
+        """Bias correction keeping every prediction stable when only recipe baselines move.
+
+        Feature j is x_j = (r_j - baseline_j) / scale_j. With scales and weights unchanged, the
+        prediction shifts by -sum_j w_j * (b'_j - b_j) / s_j, a reading-independent constant;
+        adding sum_j w_j * db_j / s_j to the bias reproduces the old predictions exactly.
+        """
+        prev_b = previous.baselines_tuple()
+        next_b = next_recipe.baselines_tuple()
+        scales = previous.scales_tuple()
+        with localcontext() as ctx:
+            ctx.prec = _DECIMAL_PREC
+            correction = sum(
+                (
+                    Decimal(str(w))
+                    * (Decimal(str(nb)) - Decimal(str(pb)))
+                    / Decimal(str(s))
+                    for w, pb, nb, s in zip(weights, prev_b, next_b, scales)
+                ),
+                Decimal(0),
+            )
+            return float(Decimal(str(bias)) + correction)
+
+    def carry_state_to_recipe(
+        self,
+        state: PressModelState,
+        previous: SynthesisRecipe,
+        next_recipe: SynthesisRecipe,
+    ) -> PressModelState:
+        """Carry an immutable state across a baseline-only handover with prediction continuity."""
+        adjusted_bias = self.baseline_handover_bias(
+            previous, state.weights, state.bias, next_recipe
+        )
+        return PressModelState(
+            weights=state.weights,
+            bias=adjusted_bias,
+            step_index=state.step_index,
+            recipe_id=next_recipe.recipe_id,
+            recipe_version=next_recipe.version,
+            cumulative_samples=state.cumulative_samples,
+        )

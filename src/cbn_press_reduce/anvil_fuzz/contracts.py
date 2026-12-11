@@ -54,6 +54,10 @@ class DirtySwitchReplayReport:
     rollback_isolation_exact: bool
     extreme_offset_finite: bool
     broken_thermocouple_isolated: bool
+    baseline_handover_predictions_stable: bool
+    full_revision_predictions_change: bool
+    invalidated_batch_replay_rejected: bool
+    post_rollback_predictions_use_restored_recipe: bool
     all_passed: bool
     details: dict[str, Any]
 
@@ -90,4 +94,37 @@ class MemoryBenchReport:
             "peak_per_item_bytes": round(self.peak_per_item_bytes, 2),
             "final_step_index": self.final_step_index,
             "final_loss": self.final_loss,
+        }
+
+
+@dataclass(frozen=True)
+class FrequentSwitchStressReport:
+    """Latency and bounded-memory regression telemetry for repeated recipe version switches."""
+
+    switch_count: int
+    predictions_per_switch: int
+    total_predictions: int
+    elapsed_ms: float
+    predictions_per_sec: float
+    peak_mem_kib: float
+    cache_entries: int
+    cache_capacity: int
+    max_handover_drift: float
+    bounded_memory: bool
+    latency_regressed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize frequent-switch stress telemetry."""
+        return {
+            "switch_count": self.switch_count,
+            "predictions_per_switch": self.predictions_per_switch,
+            "total_predictions": self.total_predictions,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "predictions_per_sec": round(self.predictions_per_sec, 1),
+            "peak_mem_kib": round(self.peak_mem_kib, 2),
+            "cache_entries": self.cache_entries,
+            "cache_capacity": self.cache_capacity,
+            "max_handover_drift": self.max_handover_drift,
+            "bounded_memory": self.bounded_memory,
+            "latency_regressed": self.latency_regressed,
         }

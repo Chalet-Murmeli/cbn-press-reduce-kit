@@ -57,6 +57,23 @@ def run_bench(items: int, batches: int) -> dict[str, Any]:
     return {"command": "bench", "benchmark": report.to_dict()}
 
 
+def run_switch_stress(switches: int, predictions: int, cache_capacity: int) -> dict[str, Any]:
+    """Run the frequent recipe-switch latency and bounded peak-memory regression guard."""
+    fuzz = AnvilFuzzService()
+    report = fuzz.run_frequent_switch_stress(
+        switch_count=switches,
+        predictions_per_switch=predictions,
+        cache_capacity=cache_capacity,
+    )
+    return {"command": "switch-stress", "stress": report.to_dict()}
+
+
+def run_prediction_parity() -> dict[str, Any]:
+    """Verify large-offset shuffled/split-batch predictions equal the whole-batch reference."""
+    fuzz = AnvilFuzzService()
+    return {"command": "prediction-parity", "parity": fuzz.run_prediction_parity()}
+
+
 def run_fault_replay() -> dict[str, Any]:
     """Run concurrency, stale-recipe, retraction, rollback, and sensor-fault replay."""
     fuzz = AnvilFuzzService()
@@ -79,6 +96,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--items", type=int, default=600, help="Total sensor readings to stream")
     p_bench.add_argument("--batches", type=int, default=30, help="Number of micro-batches")
 
+    p_switch = sub.add_parser(
+        "switch-stress", help="Frequent recipe-switch latency and bounded-memory stress"
+    )
+    p_switch.add_argument("--switches", type=int, default=40, help="Recipe version switch count")
+    p_switch.add_argument(
+        "--predictions", type=int, default=48, help="Predictions evaluated per switch"
+    )
+    p_switch.add_argument(
+        "--cache-capacity", type=int, default=8, help="Bounded LRU calibration cache entries"
+    )
+
+    sub.add_parser("prediction-parity", help="Large-offset shuffled/split prediction parity check")
     sub.add_parser("fault-replay", help="Replay recipe switch, retraction, and sensor faults")
 
     p_serve = sub.add_parser("serve", help="Start pure-stdlib HTTP diagnostic server")
@@ -115,6 +144,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_bench(items=args.items, batches=args.batches)
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
+
+    if args.subcommand == "switch-stress":
+        payload = run_switch_stress(
+            switches=args.switches,
+            predictions=args.predictions,
+            cache_capacity=args.cache_capacity,
+        )
+        stress = payload["stress"]
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if stress["bounded_memory"] and not stress["latency_regressed"] else 1
+
+    if args.subcommand == "prediction-parity":
+        payload = run_prediction_parity()
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if payload["parity"]["parity_ok"] else 1
 
     if args.subcommand == "fault-replay":
         payload = run_fault_replay()

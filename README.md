@@ -21,25 +21,32 @@ PYTHONPATH=src python3 -m cbn_press_reduce.cli demo
 # 4. CLI 吞吐与受控内存压测（tracemalloc 峰值统计）
 PYTHONPATH=src python3 -m cbn_press_reduce.cli bench --items 600 --batches 30
 
-# 5. CLI 故障回放：版本切换冲突、迟到分片撤回、异常传感器与回滚隔离
+# 5. 大偏移读数乱序/分批腔压预测与整批的定点等价验证
+PYTHONPATH=src python3 -m cbn_press_reduce.cli prediction-parity
+
+# 6. 频繁换版时延与峰值内存回归（基准-only 换版零漂移、LRU 有界）
+PYTHONPATH=src python3 -m cbn_press_reduce.cli switch-stress --switches 40 --predictions 48
+
+# 7. CLI 故障回放：版本切换冲突、迟到分片撤回、异常传感器、回滚隔离与作废批次拒绝
 PYTHONPATH=src python3 -m cbn_press_reduce.cli fault-replay
 
-# 6. 启动本地标准库 HTTP 服务（默认端口 18482）
+# 8. 启动本地标准库 HTTP 服务（默认端口 18482）
 PYTHONPATH=src python3 -m cbn_press_reduce.cli serve --host 127.0.0.1 --port 18482
 ```
 
 ## 核心子系统结构
 
-源码位于 `src/cbn_press_reduce/`，按单向依赖图拆分为 8 个独立领域子包，跨子包调用仅经公开契约与服务入口：
+源码位于 `src/cbn_press_reduce/`，按单向依赖图拆分为 9 个独立领域子包，跨子包调用仅经公开契约与服务入口：
 
 - `anvil_ingest`：六缸顶锤传感分片接入、规范化样本键构建、微批切帧、空槽占位掩码标记及未来合成窗口截断过滤。
 - `cell_calibrate`：读取活动合成工艺版本，对腔温与油压执行锚点平移不变缩放、断偶哨兵值隔离以及零方差通道保护。
-- `chamber_shield`：检测六面顶压机非对称缸压偏置与超压尖峰，执行确定性轴向降权或隔离裁决。
+- `chamber_shield`：检测六面顶压机非对称缸压偏置与超压尖峰，执行确定性轴向降权或隔离裁决（仲裁锚点可独立于校准基准）。
 - `hex_merge`：基于定点数整数累加与规范键排序的六缸分片归约器，保证单条/微批/全批/乱序/空槽掩码五种路径的数值等价。
-- `press_accum`：执行带 L2 正则、梯度范数裁剪与自适应学习率衰减的权重步进更新，确保状态不可变转移。
-- `cycle_ledger`：基于 SQLite WAL 的工艺版本与检查点持久化账本，提供乐观锁切版、批提交幂等、迟到分片撤回与回滚隔离。
+- `press_accum`：执行带 L2 正则、梯度范数裁剪与自适应学习率衰减的权重步进更新，确保状态不可变转移，并提供基准-only 换版的偏置连续性校正。
+- `chamber_predict`：版本钉扎腔压预测（定点整数批聚合，乱序分批与整批等价）、基准-only 换版预测连续性、当班可出数资格门控与有界 LRU 校准缓存。
+- `cycle_ledger`：基于 SQLite WAL 的工艺版本与检查点持久化账本，提供乐观锁切版、批提交幂等、迟到分片撤回、回滚隔离与作废批次拒绝/有效提交视图。
 - `press_verify`：串联全流程执行提交前数值一致校验与提交后摘要审计，拦截异常偏差批次。
-- `anvil_fuzz`：提供五路数值等价性验证器、并发切版脏态与回滚故障回放器以及流式内存压测工具。
+- `anvil_fuzz`：提供五路数值等价性验证器、并发切版脏态与回滚故障回放器、预测分批等价检查以及流式/频繁换版内存压测工具。
 
 ## HTTP 诊断与控制接口
 
@@ -53,6 +60,9 @@ PYTHONPATH=src python3 -m cbn_press_reduce.cli serve --host 127.0.0.1 --port 184
 | `GET /api/press/recipes` | 查询当前生效及历史合成工艺配方版本列表 |
 | `POST /api/press/rollback` | 按检查点编号或批次键执行回滚与迟到分片撤回 |
 | `GET /api/press/verify` | 获取累计最大偏差、拦截批次、有效检查点与账本摘要 |
+| `POST /api/press/predict` | 按活动配方与最新有效检查点返回逐试样腔压预测与定点批聚合 |
+| `POST /api/press/eligibility` | 当班可出数资格门控（含 HELD/作废批次拒绝原因） |
+| `GET /api/press/commits` | 核对单有效视图：仅返回未撤回/未回滚的提交 |
 
 ## 工程文档
 

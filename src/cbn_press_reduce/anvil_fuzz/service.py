@@ -11,14 +11,17 @@ from typing import Sequence
 from cbn_press_reduce.anvil_fuzz.contracts import (
     DirtySwitchReplayReport,
     FiveWayParityReport,
+    FrequentSwitchStressReport,
     MemoryBenchReport,
     SyntheticChamberConfig,
 )
 from cbn_press_reduce.anvil_ingest.contracts import ANVIL_AXES, AnvilReading, IngestPolicy
 from cbn_press_reduce.anvil_ingest.service import AnvilIngestService
 from cbn_press_reduce.cell_calibrate.service import CellCalibrateService
+from cbn_press_reduce.chamber_predict.service import ChamberPredictService
 from cbn_press_reduce.chamber_shield.service import ChamberShieldService
 from cbn_press_reduce.cycle_ledger.contracts import (
+    InvalidatedBatchError,
     OptimisticLockError,
     RecipeMismatchError,
     SynthesisRecipe,
@@ -142,20 +145,55 @@ class AnvilFuzzService:
         )
 
     def run_fault_replay(self) -> DirtySwitchReplayReport:
-        """Replay recipe version race, stale commit, retraction, rollback, and sensor faults."""
+        """Replay recipe race, stale commit, retraction, rollback, handover continuity, and faults."""
         ledger = CycleLedgerService(":memory:")
         try:
             verify = PressVerifyService(ledger=ledger)
+            predictor = verify.predictor
             recipe_v1 = ledger.get_active_recipe()
             ckpt_init = ledger.get_latest_checkpoint()
             b1_data = self.generate_synthetic_readings(SyntheticChamberConfig(sample_count=36, seed=2101))
             res_b1 = verify.run_synthesis_batch(b1_data, batch_key="replay-b1", micro_batch_size=6)
             ckpt_b1 = ledger.get_latest_checkpoint()
 
-            recipe_v2 = ledger.publish_recipe(1, {"baseline_oil_mpa": 80.5, "base_lr": 0.06, "notes": "v2_high_press"})
+            # Baseline-only handover: same raw readings must keep bit-stable chamber predictions.
+            handover_readings = self.generate_synthetic_readings(
+                SyntheticChamberConfig(sample_count=24, seed=2211)
+            )
+            pred_before = predictor.predict_batch(handover_readings, pinned_recipe=recipe_v1,
+                                                   pinned_state=PressModelState.from_checkpoint(ckpt_b1))
+            recipe_v2 = ledger.publish_recipe(1, {"baseline_oil_mpa": 80.5, "baseline_temp_k": 1668.0,
+                                                  "notes": "v2_baseline_shift"})
+            ckpt_v2 = ledger.get_latest_checkpoint()
+            pred_after = predictor.predict_batch(
+                handover_readings,
+                pinned_recipe=recipe_v2,
+                pinned_state=PressModelState.from_checkpoint(ckpt_v2),
+            )
+            before_map = {r.sample_key: r.predicted_cell_gpa for r in pred_before.records if r.contributes}
+            after_map = {r.sample_key: r.predicted_cell_gpa for r in pred_after.records if r.contributes}
+            baseline_drift = max(
+                (abs(before_map[k] - after_map.get(k, float("nan"))) for k in before_map),
+                default=float("inf"),
+            )
+            baseline_handover_stable = set(before_map) == set(after_map) and baseline_drift <= 1e-12
+
+            # A full feature-space revision (scales move) is allowed to change predictions.
+            recipe_v3 = ledger.publish_recipe(2, {"scale_oil_mpa": 9.5, "base_lr": 0.06})
+            ckpt_v3 = ledger.get_latest_checkpoint()
+            pred_v3 = predictor.predict_batch(
+                handover_readings,
+                pinned_recipe=recipe_v3,
+                pinned_state=PressModelState.from_checkpoint(ckpt_v3),
+            )
+            v3_map = {r.sample_key: r.predicted_cell_gpa for r in pred_v3.records if r.contributes}
+            full_revision_changes = any(
+                abs(after_map[k] - v3_map.get(k, after_map[k])) > 1e-9 for k in after_map
+            )
+
             opt_lock_rejected = False
             try:
-                ledger.publish_recipe(1, {"base_lr": 0.05})
+                ledger.publish_recipe(2, {"base_lr": 0.05})
             except OptimisticLockError:
                 opt_lock_rejected = True
 
@@ -169,16 +207,35 @@ class AnvilFuzzService:
             verify.run_synthesis_batch(b2_data, batch_key="replay-b2", micro_batch_size=5)
             restored_retract = ledger.retract_late_shard("replay-b2", reason="late_anomalous_press_shard")
             retraction_exact = (
-                restored_retract.weights == ckpt_b1.weights
-                and restored_retract.bias == ckpt_b1.bias
-                and restored_retract.recipe_version == recipe_v2.version
+                restored_retract.weights == ckpt_v3.weights
+                and restored_retract.bias == ckpt_v3.bias
+                and restored_retract.recipe_version == recipe_v3.version
             )
+
+            # Replaying an invalidated batch_key must be rejected, never silently honored.
+            invalidated_replay_rejected = False
+            try:
+                verify.run_synthesis_batch(b2_data, batch_key="replay-b2", micro_batch_size=5)
+            except InvalidatedBatchError:
+                invalidated_replay_rejected = True
 
             restored_init = ledger.rollback_to_checkpoint(ckpt_init.ckpt_id, reason="full_rollback_verification")
             rollback_exact = (
                 restored_init.weights == ckpt_init.weights
                 and restored_init.bias == ckpt_init.bias
                 and restored_init.recipe_version == ckpt_init.recipe_version
+            )
+
+            # After rollback, predictions and the checklist must resolve to the restored recipe only.
+            active_recipe = ledger.get_active_recipe()
+            latest_ckpt = ledger.get_latest_checkpoint()
+            post_rollback = predictor.predict_batch(handover_readings)
+            valid_commits = ledger.list_valid_commits(limit=100)
+            post_rollback_ok = (
+                post_rollback.recipe_version == active_recipe.version == ckpt_init.recipe_version
+                and post_rollback.ckpt_id == latest_ckpt.ckpt_id == ckpt_init.ckpt_id
+                and all(c.status in ("COMMITTED", "HELD") for c in valid_commits)
+                and {c.batch_key for c in valid_commits}.isdisjoint({"replay-b2"})
             )
 
             cal_svc = CellCalibrateService(ledger=ledger)
@@ -189,10 +246,23 @@ class AnvilFuzzService:
             extreme_ok = math.isfinite(temp_stat.variance) and temp_stat.variance > 0.0
             cal_res = cal_svc.calibrate_batch(extreme, recipe=recipe_v1)
             fault_isolated = len(cal_res.faults) > 0 and all(all(math.isfinite(x) for x in s.features) for s in cal_res.samples)
-            all_ok = all([opt_lock_rejected, stale_rejected, retraction_exact, rollback_exact, extreme_ok, fault_isolated])
+            all_ok = all([
+                opt_lock_rejected, stale_rejected, retraction_exact, rollback_exact,
+                extreme_ok, fault_isolated, baseline_handover_stable, full_revision_changes,
+                invalidated_replay_rejected, post_rollback_ok,
+            ])
             return DirtySwitchReplayReport(
-                opt_lock_rejected, stale_rejected, retraction_exact, rollback_exact, extreme_ok, fault_isolated, all_ok,
-                {"b1_status": res_b1.status, "v2_version": recipe_v2.version, "isolated_faults": len(cal_res.faults), "extreme_temp_variance": round(temp_stat.variance, 4)},
+                opt_lock_rejected, stale_rejected, retraction_exact, rollback_exact, extreme_ok, fault_isolated,
+                baseline_handover_stable, full_revision_changes, invalidated_replay_rejected, post_rollback_ok,
+                all_ok,
+                {
+                    "b1_status": res_b1.status,
+                    "v2_version": recipe_v2.version,
+                    "baseline_handover_max_drift": baseline_drift,
+                    "isolated_faults": len(cal_res.faults),
+                    "extreme_temp_variance": round(temp_stat.variance, 4),
+                    "valid_commit_keys": sorted(c.batch_key for c in valid_commits),
+                },
             )
         finally:
             ledger.close()
@@ -239,3 +309,145 @@ class AnvilFuzzService:
             cur_bytes / 1024.0, peak_bytes / 1024.0, peak_bytes / float(max(processed, 1)),
             state.step_index, last_loss,
         )
+
+    def run_prediction_parity(
+        self,
+        sample_count: int = 96,
+        seed: int = 3301,
+        micro_batch_size: int = 7,
+        temp_offset_k: float = 1.0e9,
+    ) -> dict[str, object]:
+        """Verify shuffled/split-batch chamber predictions equal the whole-batch reference.
+
+        Covers the large-offset reading regime (cavity temperatures around 1e9 K) where naive
+        float accumulation would diverge across batching strategies.
+        """
+        predictor = ChamberPredictService()
+        recipe = SynthesisRecipe(recipe_id="cbn-std-6x", version=1, active=True)
+        state = PressModelState((0.42, 0.18, 0.25, -0.14, 0.09), 5.20, 0, recipe.recipe_id, recipe.version, 0)
+        readings = self.generate_synthetic_readings(
+            SyntheticChamberConfig(
+                sample_count=sample_count,
+                seed=seed,
+                blank_ratio=0.1,
+                fault_ratio=0.08,
+                overpressure_ratio=0.06,
+                temp_offset_k=temp_offset_k,
+            )
+        )
+        full = predictor.predict_batch(
+            readings, pinned_recipe=recipe, pinned_state=state
+        )
+        shuffled = list(readings)
+        random.Random(seed + 31).shuffle(shuffled)
+        shuffled_result = predictor.predict_batch(
+            shuffled, pinned_recipe=recipe, pinned_state=state
+        )
+        chunks = [
+            readings[start:start + micro_batch_size]
+            for start in range(0, len(readings), micro_batch_size)
+        ]
+        chunk_batches = [
+            predictor.predict_batch(chunk, pinned_recipe=recipe, pinned_state=state)
+            for chunk in chunks if chunk
+        ]
+        merged = predictor.merge_prediction_batches(chunk_batches)
+
+        def close(a: float, b: float) -> bool:
+            return abs(a - b) <= 1e-12
+
+        parity_ok = all([
+            close(full.weighted_mean_gpa, shuffled_result.weighted_mean_gpa),
+            close(full.weighted_mean_gpa, merged.weighted_mean_gpa),
+            close(full.arithmetic_mean_gpa, shuffled_result.arithmetic_mean_gpa),
+            close(full.arithmetic_mean_gpa, merged.arithmetic_mean_gpa),
+            close(full.sum_gpa, merged.sum_gpa),
+            full.contributing_count == shuffled_result.contributing_count == merged.contributing_count,
+        ])
+        return {
+            "parity_ok": parity_ok,
+            "sample_count": sample_count,
+            "contributing_count": full.contributing_count,
+            "full_weighted_mean_gpa": full.weighted_mean_gpa,
+            "shuffled_weighted_mean_gpa": shuffled_result.weighted_mean_gpa,
+            "merged_weighted_mean_gpa": merged.weighted_mean_gpa,
+            "max_mean_diff": max(
+                abs(full.weighted_mean_gpa - shuffled_result.weighted_mean_gpa),
+                abs(full.weighted_mean_gpa - merged.weighted_mean_gpa),
+            ),
+        }
+
+    def run_frequent_switch_stress(
+        self,
+        switch_count: int = 40,
+        predictions_per_switch: int = 48,
+        cache_capacity: int = 8,
+    ) -> FrequentSwitchStressReport:
+        """Stress repeated baseline-only recipe switches for latency and bounded peak memory."""
+        if switch_count <= 0 or predictions_per_switch <= 0:
+            raise ValueError("switch_count and predictions_per_switch must be positive integers")
+        ledger = CycleLedgerService(":memory:")
+        try:
+            predictor = ChamberPredictService(ledger=ledger, cache_capacity=cache_capacity)
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            else:
+                tracemalloc.reset_peak()
+
+            start_t = time.perf_counter()
+            max_drift = 0.0
+            total_predictions = 0
+            expected_version = 1
+            for switch_idx in range(switch_count):
+                active = ledger.get_active_recipe()
+                readings = self.generate_synthetic_readings(
+                    SyntheticChamberConfig(
+                        sample_count=predictions_per_switch,
+                        seed=6100 + switch_idx,
+                        blank_ratio=0.08,
+                        overpressure_ratio=0.05,
+                    )
+                )
+                before = predictor.predict_batch(readings)
+                # Alternate baseline adjustments; only baseline fields move -> predictions stay stable.
+                baseline_oil = 78.0 + (1.5 if switch_idx % 2 == 0 else -0.75)
+                baseline_temp = 1650.0 + (12.0 if switch_idx % 2 == 0 else -6.0)
+                ledger.publish_recipe(
+                    expected_version,
+                    {"baseline_oil_mpa": baseline_oil, "baseline_temp_k": baseline_temp},
+                )
+                expected_version += 1
+                after = predictor.predict_batch(readings)
+                before_map = {r.sample_key: r.predicted_cell_gpa for r in before.records if r.contributes}
+                after_map = {r.sample_key: r.predicted_cell_gpa for r in after.records if r.contributes}
+                drift = max(
+                    (abs(before_map[k] - after_map[k]) for k in before_map if k in after_map),
+                    default=0.0,
+                )
+                max_drift = max(max_drift, drift)
+                total_predictions += after.contributing_count
+
+            elapsed_s = max(time.perf_counter() - start_t, 1e-9)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                tracemalloc.stop()
+            info = predictor.cache_info()
+            bounded = info["entries"] <= cache_capacity
+            # Regression guard: baseline-only handovers must remain effectively drift-free.
+            latency_regressed = max_drift > 1e-12
+            return FrequentSwitchStressReport(
+                switch_count=switch_count,
+                predictions_per_switch=predictions_per_switch,
+                total_predictions=total_predictions,
+                elapsed_ms=elapsed_s * 1000.0,
+                predictions_per_sec=total_predictions / elapsed_s,
+                peak_mem_kib=peak_bytes / 1024.0,
+                cache_entries=info["entries"],
+                cache_capacity=cache_capacity,
+                max_handover_drift=max_drift,
+                bounded_memory=bounded,
+                latency_regressed=latency_regressed,
+            )
+        finally:
+            ledger.close()

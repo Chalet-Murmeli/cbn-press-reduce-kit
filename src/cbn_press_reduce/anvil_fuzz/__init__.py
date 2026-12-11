@@ -3,6 +3,7 @@
 from cbn_press_reduce.anvil_fuzz.contracts import (
     DirtySwitchReplayReport,
     FiveWayParityReport,
+    FrequentSwitchStressReport,
     MemoryBenchReport,
     SyntheticChamberConfig,
 )
@@ -11,6 +12,7 @@ from cbn_press_reduce.anvil_fuzz.service import AnvilFuzzService
 __all__ = [
     "DirtySwitchReplayReport",
     "FiveWayParityReport",
+    "FrequentSwitchStressReport",
     "MemoryBenchReport",
     "SyntheticChamberConfig",
     "AnvilFuzzService",

@@ -8,26 +8,93 @@ import math
 import sqlite3
 import threading
 from dataclasses import replace
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Sequence
 
 from cbn_press_reduce.cycle_ledger.contracts import (
     AnvilCheckpoint,
+    INVALID_COMMIT_STATUSES,
+    InvalidatedBatchError,
     LedgerSnapshot,
     OptimisticLockError,
     PressBatchCommit,
     RecipeMismatchError,
     ShieldedAnvilRecord,
     SynthesisRecipe,
+    VALID_COMMIT_STATUSES,
 )
 
 DEFAULT_INITIAL_WEIGHTS: tuple[float, ...] = (0.42, 0.18, 0.25, -0.14, 0.09)
 DEFAULT_INITIAL_BIAS: float = 5.20
+
+# Calibration fields grouped by how they move the linear-regression feature space.
+_BASELINE_FIELDS: tuple[str, ...] = (
+    "baseline_oil_mpa",
+    "baseline_power_kw",
+    "baseline_temp_k",
+    "baseline_seal_mm",
+    "baseline_hold_min",
+)
+_SCALE_FIELDS: tuple[str, ...] = (
+    "scale_oil_mpa",
+    "scale_power_kw",
+    "scale_temp_k",
+    "scale_seal_mm",
+    "scale_hold_min",
+)
+_POLICY_FIELDS: tuple[str, ...] = (
+    "overpressure_delta_mpa",
+    "max_safe_oil_mpa",
+    "clip_norm",
+    "base_lr",
+    "lr_decay",
+    "l2_reg",
+)
+
+
+def _is_baseline_only_change(current: SynthesisRecipe, updates: dict[str, Any]) -> bool:
+    """Return True when a recipe upgrade moves only the five calibration baselines."""
+    changed: set[str] = set()
+    for field in (*_BASELINE_FIELDS, *_SCALE_FIELDS, *_POLICY_FIELDS):
+        if field in updates and float(updates[field]) != float(getattr(current, field)):
+            changed.add(field)
+    return bool(changed) and changed.issubset(set(_BASELINE_FIELDS))
+
+
+def _baseline_continuity_bias(
+    current: SynthesisRecipe,
+    next_recipe: SynthesisRecipe,
+    weights: Sequence[float],
+    bias: float,
+) -> float:
+    """Absorb baseline-origin shifts into the bias so raw-reading predictions stay identical.
+
+    With x_j = (r_j - b_j) / s_j fixed scales and weights, moving b_j -> b'_j changes each
+    prediction by -sum_j w_j (b'_j - b_j) / s_j (a constant). Adding sum_j w_j db_j / s_j to
+    the bias cancels it exactly, reproducing the old recipe's predictions on identical readings.
+    """
+    prev_b = current.baselines_tuple()
+    next_b = next_recipe.baselines_tuple()
+    scales = current.scales_tuple()
+    with localcontext() as ctx:
+        ctx.prec = 40
+        correction = sum(
+            (
+                Decimal(str(w))
+                * (Decimal(str(nb)) - Decimal(str(pb)))
+                / Decimal(str(s))
+                for w, pb, nb, s in zip(weights, prev_b, next_b, scales)
+            ),
+            Decimal(0),
+        )
+        return float(Decimal(str(bias)) + correction)
 RECIPE_COLUMNS: tuple[str, ...] = (
     "recipe_id", "version", "active",
     "baseline_oil_mpa", "baseline_power_kw", "baseline_temp_k", "baseline_seal_mm", "baseline_hold_min",
     "scale_oil_mpa", "scale_power_kw", "scale_temp_k", "scale_seal_mm", "scale_hold_min",
     "overpressure_delta_mpa", "max_safe_oil_mpa", "clip_norm", "base_lr", "lr_decay", "l2_reg", "notes", "created_at",
+    "arbitration_baseline_oil_mpa",
 )
 
 SCHEMA_SQL = (
@@ -38,7 +105,8 @@ SCHEMA_SQL = (
     "scale_power_kw REAL NOT NULL, scale_temp_k REAL NOT NULL, scale_seal_mm REAL NOT NULL,"
     "scale_hold_min REAL NOT NULL, overpressure_delta_mpa REAL NOT NULL, max_safe_oil_mpa REAL NOT NULL,"
     "clip_norm REAL NOT NULL, base_lr REAL NOT NULL, lr_decay REAL NOT NULL, l2_reg REAL NOT NULL,"
-    "notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY (recipe_id, version));"
+    "notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, arbitration_baseline_oil_mpa REAL, "
+    "PRIMARY KEY (recipe_id, version));"
     "CREATE TABLE IF NOT EXISTS anvil_checkpoints ("
     "ckpt_id INTEGER PRIMARY KEY AUTOINCREMENT, recipe_id TEXT NOT NULL, recipe_version INTEGER NOT NULL,"
     "step_index INTEGER NOT NULL, weights_json TEXT NOT NULL, bias REAL NOT NULL, sample_count INTEGER NOT NULL,"
@@ -134,6 +202,8 @@ class CycleLedgerService:
     def _row_to_recipe(row: sqlite3.Row) -> SynthesisRecipe:
         kwargs: dict[str, Any] = {col: row[col] for col in RECIPE_COLUMNS}
         kwargs["active"] = bool(kwargs["active"])
+        if kwargs.get("arbitration_baseline_oil_mpa") is not None:
+            kwargs["arbitration_baseline_oil_mpa"] = float(kwargs["arbitration_baseline_oil_mpa"])
         return SynthesisRecipe(**kwargs)
 
     @staticmethod
@@ -192,12 +262,29 @@ class CycleLedgerService:
                 now = _utc_now()
                 self._conn.execute("UPDATE synthesis_recipes SET active = 0 WHERE active = 1")
                 allowed = {k: (str(v) if k == "notes" else float(v)) for k, v in updates.items() if k in RECIPE_COLUMNS and k not in {"recipe_id", "version", "active", "created_at"}}
-                next_recipe = replace(current, version=current.version + 1, active=True, created_at=now, **allowed)
+                baseline_only = _is_baseline_only_change(current, allowed)
+                carry_kwargs = dict(allowed)
+                if baseline_only and "arbitration_baseline_oil_mpa" not in carry_kwargs:
+                    # Keep the safety-shield reference frame fixed across a baseline-only handover
+                    # so the same raw readings receive identical down-weight/quarantine verdicts.
+                    carry_kwargs["arbitration_baseline_oil_mpa"] = current.shield_reference_oil_mpa
+                next_recipe = replace(
+                    current, version=current.version + 1, active=True, created_at=now, **carry_kwargs
+                )
                 self._insert_recipe_row(next_recipe)
                 latest = self._latest_valid_checkpoint_unlocked()
+                # Baseline-only handover: carry weights unchanged but absorb the origin shift into
+                # the bias, so any raw sample keeps the identical chamber pressure prediction across
+                # the handover. Full feature-space revisions carry weights verbatim for re-training.
+                if baseline_only:
+                    carried_bias = _baseline_continuity_bias(
+                        current, next_recipe, latest.weights, latest.bias
+                    )
+                else:
+                    carried_bias = latest.bias
                 self._insert_checkpoint_row(
                     next_recipe.recipe_id, next_recipe.version, latest.step_index,
-                    latest.weights, latest.bias, latest.sample_count, now,
+                    latest.weights, carried_bias, latest.sample_count, now,
                 )
                 self._conn.execute("COMMIT")
                 return next_recipe
@@ -233,42 +320,54 @@ class CycleLedgerService:
         """Atomically persist batch commit, checkpoint, and shielded anvils idempotently."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
+            invalidated_error: InvalidatedBatchError | None = None
             try:
                 existing = self._conn.execute("SELECT * FROM press_batch_commits WHERE batch_key = ?", (batch_key,)).fetchone()
                 if existing is not None:
-                    ckpt = self._latest_valid_checkpoint_unlocked()
-                    self._conn.execute("COMMIT")
-                    return self._row_to_commit(existing), ckpt, True
+                    if str(existing["status"]) in INVALID_COMMIT_STATUSES:
+                        # 核对单不得再认作废批次：重放一个已撤回/回滚的 batch_key 必须显式失败，
+                        # 调用方需换用新 batch_key 并按恢复后的配方重新出数。
+                        invalidated_error = InvalidatedBatchError(
+                            f"batch_key {batch_key} is {existing['status']} and cannot be replayed; "
+                            "resubmit under a new batch_key against the restored recipe"
+                        )
+                        self._conn.execute("COMMIT")
+                    else:
+                        ckpt = self._latest_valid_checkpoint_unlocked()
+                        self._conn.execute("COMMIT")
+                        return self._row_to_commit(existing), ckpt, True
+                else:
+                    active_row = self._conn.execute("SELECT recipe_id, version FROM synthesis_recipes WHERE active = 1 LIMIT 1").fetchone()
+                    if active_row is None or str(active_row["recipe_id"]) != recipe_id or int(active_row["version"]) != recipe_version:
+                        active_ver = int(active_row["version"]) if active_row else -1
+                        raise RecipeMismatchError(f"Stale recipe version {recipe_version}; active version is {active_ver}")
 
-                active_row = self._conn.execute("SELECT recipe_id, version FROM synthesis_recipes WHERE active = 1 LIMIT 1").fetchone()
-                if active_row is None or str(active_row["recipe_id"]) != recipe_id or int(active_row["version"]) != recipe_version:
-                    active_ver = int(active_row["version"]) if active_row else -1
-                    raise RecipeMismatchError(f"Stale recipe version {recipe_version}; active version is {active_ver}")
-
-                now = _utc_now()
-                ckpt_id = (
-                    self._insert_checkpoint_row(recipe_id, recipe_version, step_index, weights, bias, sample_count, now)
-                    if status == "COMMITTED" else None
-                )
-                cur = self._conn.execute(
-                    "INSERT INTO press_batch_commits (batch_key, recipe_id, recipe_version, ckpt_id, status, "
-                    "active_count, blank_count, future_excluded, max_deviation, retracted_at, reason, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
-                    (batch_key, recipe_id, recipe_version, ckpt_id, status, int(active_count), int(blank_count), int(future_excluded), float(max_deviation), reason, now),
-                )
-                for rec in shielded_records:
-                    self._conn.execute(
-                        "INSERT INTO shielded_anvils (batch_key, press_id, anvil_axis, oil_pressure_mpa, "
-                        "delta_from_median_mpa, action, scale_factor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (batch_key, rec.press_id, rec.anvil_axis, float(rec.oil_pressure_mpa), float(rec.delta_from_median_mpa), rec.action, float(rec.scale_factor), rec.reason, now),
+                    now = _utc_now()
+                    ckpt_id = (
+                        self._insert_checkpoint_row(recipe_id, recipe_version, step_index, weights, bias, sample_count, now)
+                        if status == "COMMITTED" else None
                     )
-                commit_row = self._conn.execute("SELECT * FROM press_batch_commits WHERE commit_id = ?", (int(cur.lastrowid),)).fetchone()
-                latest_ckpt = self._latest_valid_checkpoint_unlocked()
-                self._conn.execute("COMMIT")
-                return self._row_to_commit(commit_row), latest_ckpt, False
+                    cur = self._conn.execute(
+                        "INSERT INTO press_batch_commits (batch_key, recipe_id, recipe_version, ckpt_id, status, "
+                        "active_count, blank_count, future_excluded, max_deviation, retracted_at, reason, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                        (batch_key, recipe_id, recipe_version, ckpt_id, status, int(active_count), int(blank_count), int(future_excluded), float(max_deviation), reason, now),
+                    )
+                    for rec in shielded_records:
+                        self._conn.execute(
+                            "INSERT INTO shielded_anvils (batch_key, press_id, anvil_axis, oil_pressure_mpa, "
+                            "delta_from_median_mpa, action, scale_factor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (batch_key, rec.press_id, rec.anvil_axis, float(rec.oil_pressure_mpa), float(rec.delta_from_median_mpa), rec.action, float(rec.scale_factor), rec.reason, now),
+                        )
+                    commit_row = self._conn.execute("SELECT * FROM press_batch_commits WHERE commit_id = ?", (int(cur.lastrowid),)).fetchone()
+                    latest_ckpt = self._latest_valid_checkpoint_unlocked()
+                    self._conn.execute("COMMIT")
+                    return self._row_to_commit(commit_row), latest_ckpt, False
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+            assert invalidated_error is not None
+            raise invalidated_error
 
     def retract_late_shard(self, batch_key: str, reason: str = "late_shard_retraction") -> AnvilCheckpoint:
         """Retract a committed batch and roll back checkpoints created at or after it."""
@@ -286,7 +385,8 @@ class CycleLedgerService:
                 if target_ckpt is not None:
                     self._conn.execute("UPDATE anvil_checkpoints SET rolled_back = 1 WHERE ckpt_id >= ?", (int(target_ckpt),))
                     self._conn.execute(
-                        "UPDATE press_batch_commits SET status = 'ROLLED_BACK', reason = ? WHERE ckpt_id > ? AND status = 'COMMITTED'",
+                        "UPDATE press_batch_commits SET status = 'ROLLED_BACK', reason = ? "
+                        "WHERE ckpt_id > ? AND status = 'COMMITTED'",
                         (f"cascaded_from:{batch_key}", int(target_ckpt)),
                     )
                 restored = self._latest_valid_checkpoint_unlocked()
@@ -309,7 +409,8 @@ class CycleLedgerService:
                     raise KeyError(f"Checkpoint {ckpt_id} not found or already rolled back")
                 self._conn.execute("UPDATE anvil_checkpoints SET rolled_back = 1 WHERE ckpt_id > ?", (int(ckpt_id),))
                 self._conn.execute(
-                    "UPDATE press_batch_commits SET status = 'ROLLED_BACK', reason = ? WHERE ckpt_id > ? AND status = 'COMMITTED'",
+                    "UPDATE press_batch_commits SET status = 'ROLLED_BACK', reason = ? "
+                    "WHERE ckpt_id > ? AND status IN ('COMMITTED', 'HELD')",
                     (reason, int(ckpt_id)),
                 )
                 restored = self._row_to_checkpoint(target)
@@ -331,6 +432,29 @@ class CycleLedgerService:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM press_batch_commits ORDER BY commit_id DESC LIMIT ?", (int(limit),)).fetchall()
             return [self._row_to_commit(r) for r in rows]
+
+    def list_valid_commits(self, limit: int = 50) -> list[PressBatchCommit]:
+        """Return only currently-effective commits (COMMITTED/HELD), hiding retracted/rolled-back rows.
+
+        The verification checklist must never present invalidated batches as authoritative.
+        """
+        placeholders = ", ".join("?" for _ in VALID_COMMIT_STATUSES)
+        query = (
+            "SELECT * FROM press_batch_commits WHERE status IN "
+            f"({placeholders}) ORDER BY commit_id DESC LIMIT ?"
+        )
+        params = tuple(VALID_COMMIT_STATUSES) + (int(limit),)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+            return [self._row_to_commit(r) for r in rows]
+
+    def is_batch_invalidated(self, batch_key: str) -> bool:
+        """Return True when the batch key belongs to a retracted or rolled-back commit."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM press_batch_commits WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            return row is not None and str(row["status"]) in INVALID_COMMIT_STATUSES
 
     def get_snapshot(self) -> LedgerSnapshot:
         """Return an atomic diagnostic snapshot of ledger tables and active versions."""

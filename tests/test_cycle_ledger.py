@@ -8,6 +8,7 @@ from pathlib import Path
 
 from cbn_press_reduce.cycle_ledger import (
     CycleLedgerService,
+    InvalidatedBatchError,
     OptimisticLockError,
     RecipeMismatchError,
     ShieldedAnvilRecord,
@@ -159,6 +160,78 @@ class TestCycleLedger(unittest.TestCase):
         self.assertEqual(restored.bias, ckpt0.bias)
         self.assertEqual(self.ledger.get_active_recipe().version, 1)
         self.assertEqual(self.ledger.get_commit("batch-v2-1").status, "ROLLED_BACK")
+
+    def test_replaying_retracted_batch_key_raises_invalidated_batch_error(self) -> None:
+        self.ledger.commit_batch(
+            batch_key="batch-live",
+            recipe_id="cbn-std-6x",
+            recipe_version=1,
+            step_index=1,
+            weights=(0.44, 0.19, 0.24, -0.15, 0.10),
+            bias=5.16,
+            sample_count=20,
+            active_count=20,
+            blank_count=0,
+            future_excluded=0,
+            max_deviation=0.0,
+        )
+        self.ledger.retract_late_shard("batch-live", reason="late_shard")
+        self.assertTrue(self.ledger.is_batch_invalidated("batch-live"))
+        with self.assertRaises(InvalidatedBatchError):
+            self.ledger.commit_batch(
+                batch_key="batch-live",
+                recipe_id="cbn-std-6x",
+                recipe_version=1,
+                step_index=9,
+                weights=(0.99,) * 5,
+                bias=9.99,
+                sample_count=40,
+                active_count=20,
+                blank_count=0,
+                future_excluded=0,
+                max_deviation=0.0,
+            )
+
+    def test_list_valid_commits_hides_retracted_and_rolled_back_rows(self) -> None:
+        self.ledger.commit_batch(
+            batch_key="keep-1",
+            recipe_id="cbn-std-6x", recipe_version=1, step_index=1,
+            weights=(0.44, 0.19, 0.24, -0.15, 0.10), bias=5.16, sample_count=20,
+            active_count=20, blank_count=0, future_excluded=0, max_deviation=0.0,
+        )
+        self.ledger.commit_batch(
+            batch_key="drop-1",
+            recipe_id="cbn-std-6x", recipe_version=1, step_index=2,
+            weights=(0.50, 0.20, 0.23, -0.14, 0.09), bias=5.10, sample_count=40,
+            active_count=20, blank_count=0, future_excluded=0, max_deviation=0.0,
+        )
+        self.ledger.retract_late_shard("drop-1", reason="late")
+        valid = self.ledger.list_valid_commits(limit=10)
+        self.assertEqual([c.batch_key for c in valid], ["keep-1"])
+        self.assertNotIn("drop-1", {c.batch_key for c in valid})
+        # The raw audit trail still retains the invalidated row for forensics.
+        all_rows = self.ledger.list_commits(limit=10)
+        self.assertEqual({c.batch_key for c in all_rows}, {"keep-1", "drop-1"})
+
+    def test_baseline_only_publish_carries_bias_correction_and_fixed_shield_anchor(self) -> None:
+        before = self.ledger.get_latest_checkpoint()
+        v1 = self.ledger.get_active_recipe()
+        v2 = self.ledger.publish_recipe(
+            expected_version=1,
+            updates={"baseline_oil_mpa": 82.0, "baseline_temp_k": 1680.0},
+        )
+        after = self.ledger.get_latest_checkpoint()
+        self.assertEqual(after.weights, before.weights)
+        self.assertNotEqual(after.bias, before.bias)
+        self.assertEqual(v2.shield_reference_oil_mpa, v1.baseline_oil_mpa)
+        self.assertEqual(v2.baseline_oil_mpa, 82.0)
+
+    def test_full_revision_publish_keeps_bias_unchanged(self) -> None:
+        before = self.ledger.get_latest_checkpoint()
+        self.ledger.publish_recipe(expected_version=1, updates={"scale_oil_mpa": 10.5})
+        after = self.ledger.get_latest_checkpoint()
+        self.assertEqual(after.weights, before.weights)
+        self.assertEqual(after.bias, before.bias)
 
 
 if __name__ == "__main__":

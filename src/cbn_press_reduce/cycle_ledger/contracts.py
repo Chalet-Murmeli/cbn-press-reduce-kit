@@ -16,6 +16,16 @@ class RecipeMismatchError(RuntimeError):
     """Raised when an in-flight batch tries to commit against a stale recipe version."""
 
 
+class InvalidatedBatchError(RuntimeError):
+    """Raised when a retracted/rolled-back batch is replayed as if it were still authoritative."""
+
+
+# Commit statuses that no longer represent an effective part of the current ledger state.
+INVALID_COMMIT_STATUSES: frozenset[str] = frozenset({"RETRACTED", "ROLLED_BACK"})
+VALID_COMMIT_STATUSES: frozenset[str] = frozenset({"COMMITTED", "HELD"})
+BATCH_STATUS_FROZEN: frozenset[str] = frozenset({"RETRACTED", "ROLLED_BACK", "HELD"})
+
+
 @dataclass(frozen=True)
 class SynthesisRecipe:
     """Versioned six-anvil cBN synthesis calibration and safety policy."""
@@ -41,6 +51,16 @@ class SynthesisRecipe:
     l2_reg: float = 1e-4
     notes: str = ""
     created_at: str = ""
+    # Independent hydraulic reference used by the safety shield. Baseline-only handovers keep this
+    # anchor fixed so down-weight/quarantine verdicts (and thus predictions) stay stable across them.
+    arbitration_baseline_oil_mpa: float | None = None
+
+    @property
+    def shield_reference_oil_mpa(self) -> float:
+        """Oil-pressure anchor the chamber shield arbitrates against."""
+        return self.baseline_oil_mpa if self.arbitration_baseline_oil_mpa is None else float(
+            self.arbitration_baseline_oil_mpa
+        )
 
     def baselines_tuple(self) -> tuple[float, float, float, float, float]:
         """Return ordered channel baselines matching physical sensor order."""

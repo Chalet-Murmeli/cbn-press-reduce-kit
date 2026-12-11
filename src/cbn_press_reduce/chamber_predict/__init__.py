@@ -1,0 +1,46 @@
+"""Version-pinned chamber pressure prediction, handover continuity, and floor emit gating."""
+
+from cbn_press_reduce.chamber_predict.contracts import (
+    ELIGIBLE_DOWNWEIGHTED,
+    ELIGIBLE_OK,
+    EMITTABLE_REASONS,
+    HANDOVER_BASELINE_ONLY,
+    HANDOVER_FULL_REVISION,
+    EligibilityBatchResult,
+    EligibilityDecision,
+    HandoverAssessment,
+    PredictionBatchResult,
+    PredictionRecord,
+    REJECT_BATCH_HELD,
+    REJECT_BATCH_INVALIDATED,
+    REJECT_BLANK_SLOT,
+    REJECT_DUPLICATE_KEY,
+    REJECT_FUTURE_WINDOW,
+    REJECT_INVALID_AXIS,
+    REJECT_QUARANTINED,
+    REJECT_SENSOR_FAULT,
+)
+from cbn_press_reduce.chamber_predict.service import ChamberPredictService, classify_handover
+
+__all__ = [
+    "ChamberPredictService",
+    "classify_handover",
+    "HandoverAssessment",
+    "PredictionRecord",
+    "PredictionBatchResult",
+    "EligibilityDecision",
+    "EligibilityBatchResult",
+    "HANDOVER_BASELINE_ONLY",
+    "HANDOVER_FULL_REVISION",
+    "ELIGIBLE_OK",
+    "ELIGIBLE_DOWNWEIGHTED",
+    "EMITTABLE_REASONS",
+    "REJECT_BATCH_HELD",
+    "REJECT_BATCH_INVALIDATED",
+    "REJECT_BLANK_SLOT",
+    "REJECT_DUPLICATE_KEY",
+    "REJECT_FUTURE_WINDOW",
+    "REJECT_INVALID_AXIS",
+    "REJECT_QUARANTINED",
+    "REJECT_SENSOR_FAULT",
+]

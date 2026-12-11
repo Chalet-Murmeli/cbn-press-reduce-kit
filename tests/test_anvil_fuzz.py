@@ -34,7 +34,36 @@ class TestAnvilFuzz(unittest.TestCase):
         self.assertTrue(report.rollback_isolation_exact)
         self.assertTrue(report.extreme_offset_finite)
         self.assertTrue(report.broken_thermocouple_isolated)
+        self.assertTrue(report.baseline_handover_predictions_stable)
+        self.assertTrue(report.full_revision_predictions_change)
+        self.assertTrue(report.invalidated_batch_replay_rejected)
+        self.assertTrue(report.post_rollback_predictions_use_restored_recipe)
         self.assertTrue(report.all_passed)
+        self.assertLessEqual(report.details["baseline_handover_max_drift"], 1e-12)
+
+    def test_prediction_parity_holds_for_large_offset_shuffled_and_split_batches(self) -> None:
+        parity = self.svc.run_prediction_parity(sample_count=84, seed=3317, micro_batch_size=5)
+        self.assertTrue(parity["parity_ok"])
+        self.assertEqual(parity["max_mean_diff"], 0.0)
+        self.assertGreater(parity["contributing_count"], 0)
+
+    def test_frequent_switch_stress_keeps_latency_drift_zero_and_memory_bounded(self) -> None:
+        report = self.svc.run_frequent_switch_stress(
+            switch_count=24, predictions_per_switch=24, cache_capacity=6
+        )
+        self.assertEqual(report.switch_count, 24)
+        self.assertTrue(report.bounded_memory)
+        self.assertLessEqual(report.cache_entries, 6)
+        self.assertLessEqual(report.max_handover_drift, 1e-12)
+        self.assertFalse(report.latency_regressed)
+        self.assertGreater(report.predictions_per_sec, 0.0)
+        self.assertGreater(report.peak_mem_kib, 0.0)
+
+    def test_frequent_switch_stress_rejects_non_positive_arguments(self) -> None:
+        with self.assertRaises(ValueError):
+            self.svc.run_frequent_switch_stress(switch_count=0)
+        with self.assertRaises(ValueError):
+            self.svc.run_frequent_switch_stress(predictions_per_switch=0)
 
     def test_memory_bench_reports_bounded_peak_and_positive_throughput(self) -> None:
         bench = self.svc.run_memory_bench(items=72, batches=6)

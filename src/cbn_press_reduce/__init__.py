@@ -3,6 +3,7 @@
 from cbn_press_reduce.anvil_fuzz import AnvilFuzzService
 from cbn_press_reduce.anvil_ingest import AnvilIngestService, AnvilReading
 from cbn_press_reduce.cell_calibrate import CellCalibrateService
+from cbn_press_reduce.chamber_predict import ChamberPredictService
 from cbn_press_reduce.chamber_shield import ChamberShieldService
 from cbn_press_reduce.cycle_ledger import CycleLedgerService, SynthesisRecipe
 from cbn_press_reduce.hex_merge import HexMergeService
@@ -17,6 +18,7 @@ __all__ = [
     "AnvilIngestService",
     "AnvilReading",
     "CellCalibrateService",
+    "ChamberPredictService",
     "ChamberShieldService",
     "CycleLedgerService",
     "HexMergeService",

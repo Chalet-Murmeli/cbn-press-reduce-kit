@@ -33,13 +33,44 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(code_r, 200)
         paths = {r["path"] for r in routes["routes"]}
         self.assertTrue(
-            {"/healthz", "/routes", "/api/press/cycles", "/api/press/recipes", "/api/press/rollback", "/api/press/verify"}
+            {
+                "/healthz", "/routes", "/api/press/cycles", "/api/press/recipes",
+                "/api/press/rollback", "/api/press/verify", "/api/press/predict",
+                "/api/press/eligibility", "/api/press/commits",
+            }
             <= paths
         )
 
         code_rec, recipes = self.app.dispatch("GET", "/api/press/recipes")
         self.assertEqual(code_rec, 200)
         self.assertEqual(recipes["count"], 1)
+
+    def test_predict_eligibility_and_valid_commit_routes(self) -> None:
+        readings = self.fuzz.generate_synthetic_readings(
+            SyntheticChamberConfig(sample_count=24, seed=910, blank_ratio=0.1, fault_ratio=0.15)
+        )
+        payload = [r.to_dict() for r in readings]
+        code_p, prediction = self.app.dispatch("POST", "/api/press/predict", {"readings": payload})
+        self.assertEqual(code_p, 200)
+        self.assertEqual(prediction["recipe_version"], 1)
+        self.assertGreater(prediction["contributing_count"], 0)
+
+        code_e, eligibility = self.app.dispatch(
+            "POST", "/api/press/eligibility", {"readings": payload}
+        )
+        self.assertEqual(code_e, 200)
+        self.assertEqual(
+            eligibility["emittable_count"] + eligibility["rejected_count"],
+            len(eligibility["decisions"]),
+        )
+
+        code_c, commits = self.app.dispatch("GET", "/api/press/commits?limit=10")
+        self.assertEqual(code_c, 200)
+        self.assertEqual(commits["count"], 0)
+
+        code_bad, bad = self.app.dispatch("POST", "/api/press/predict", {"readings": []})
+        self.assertEqual(code_bad, 400)
+        self.assertIn("error", bad)
 
     def test_post_cycles_verify_and_rollback_workflow(self) -> None:
         readings = self.fuzz.generate_synthetic_readings(
@@ -66,6 +97,25 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(code_rb, 200)
         self.assertEqual(rb_res["action"], "retract_late_shard")
         self.assertEqual(rb_res["restored_checkpoint"]["step_index"], 0)
+
+        # Replaying the now-invalidated batch key must be a 409, not a silent replay.
+        code_replay, replay_body = self.app.dispatch(
+            "POST", "/api/press/cycles",
+            {"batch_key": "api-batch-001", "micro_batch_size": 6, "readings": [r.to_dict() for r in readings]},
+        )
+        self.assertEqual(code_replay, 409)
+        self.assertIn("RETRACTED", replay_body["error"])
+
+        # Checklist and predictions resolve only to the restored recipe/checkpoint.
+        code_commits, commits = self.app.dispatch("GET", "/api/press/commits")
+        self.assertEqual(code_commits, 200)
+        self.assertEqual(commits["count"], 0)
+        code_pred, pred = self.app.dispatch(
+            "POST", "/api/press/predict", {"readings": [r.to_dict() for r in readings]}
+        )
+        self.assertEqual(code_pred, 200)
+        self.assertEqual(pred["recipe_version"], 1)
+        self.assertEqual(pred["ckpt_id"], self.app.ledger.get_latest_checkpoint().ckpt_id)
 
     def test_bad_requests_and_unknown_routes_return_clean_errors(self) -> None:
         code_404, body_404 = self.app.dispatch("GET", "/api/press/missing")

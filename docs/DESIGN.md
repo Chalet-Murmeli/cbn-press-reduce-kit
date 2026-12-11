@@ -13,7 +13,7 @@
 
 ## 2. 模块边界与单向依赖图
 
-系统由 8 个独立业务子包构成严格有向无环图（DAG），所有跨子包引用仅通过公开的 `contracts` 与 `service` 契约层完成：
+系统由 9 个独立业务子包构成严格有向无环图（DAG），所有跨子包引用仅通过公开的 `contracts` 与 `service` 契约层完成：
 
 ```text
 anvil_ingest (接入/切帧/掩码/时间截断)       cycle_ledger (SQLite WAL 配方/检查点/提交账本)
@@ -29,16 +29,19 @@ anvil_ingest (接入/切帧/掩码/时间截断)       cycle_ledger (SQLite WAL 
                 hex_merge (定点整数累加与规范键六缸归约)
                            |
                            v
-               press_accum (正则化/范数裁剪/自适应衰减步进)
+               press_accum (正则化/范数裁剪/自适应衰减步进/基准换版偏置校正)
+                           |
+                           v
+             chamber_predict (版本钉扎腔压预测/换版连续性/当班资格门控/有界 LRU)
                            |
                            v
              press_verify (提交前一致性校验/异常拦截/账本审计)
                            |
                            v
-              anvil_fuzz (五路等价压测/并发切版与回滚故障回放)
+              anvil_fuzz (五路等价压测/并发切版与回滚故障回放/换版时延内存压测)
 ```
 
-- **持久化状态传播路径**：`cycle_ledger` 以 SQLite WAL 模式持久化活动 `synthesis_recipes` 版本与 `anvil_checkpoints` 权重快照；`cell_calibrate` 与 `chamber_shield` 读取固定版本快照执行校准与仲裁；`press_accum` 在版本校验通过后产出新状态；`press_verify` 在核验提交前偏差与有限性后执行原子落库，并向 `shielded_anvils` 写入被降权或隔离的顶锤记录。
+- **持久化状态传播路径**：`cycle_ledger` 以 SQLite WAL 模式持久化活动 `synthesis_recipes` 版本与 `anvil_checkpoints` 权重快照；`cell_calibrate` 与 `chamber_shield` 读取固定版本快照执行校准与仲裁；`press_accum` 在版本校验通过后产出新状态；`chamber_predict` 每次调用从账本实时解析活动配方与最新有效检查点，绝不缓存版本化上下文；`press_verify` 在核验提交前偏差与有限性后执行原子落库，并向 `shielded_anvils` 写入被降权或隔离的顶锤记录。
 - **单向隔离保证**：底层子包不回指上层服务；每一步模型参数转移均构造不可变新状态对象，避免中途异常破坏内存参数。
 
 ## 3. 核心数值与状态机机制
@@ -51,6 +54,12 @@ anvil_ingest (接入/切帧/掩码/时间截断)       cycle_ledger (SQLite WAL 
 
 ### 3.3 配方乐观锁与回滚隔离
 `cycle_ledger` 对 `synthesis_recipes` 的版本升级强制校验 `expected_version`，拒绝过期写请求；批提交按 `batch_key` 幂等落库，重复投递不重复更新权重；撤回迟到分片或回滚至历史检查点时，在单一 SQLite 事务中标记后续提交失效并恢复目标检查点权重与校验和。
+
+### 3.4 基准-only 换版的预测连续性
+仅调整五个校准基准（基线温压等）而尺度与权重不变时，归一化特征的原点平移对线性预测只产生一个与试样无关的常量漂移。`publish_recipe` 在落新版检查点时通过 `Decimal(prec=40)` 精确计算该校正量并并入偏置（`b' = b + Σ w_j·Δb_j/s_j`），使同一原始读数在交接前后预测严格一致；安全仲裁锚点 `arbitration_baseline_oil_mpa` 独立保留，保证降权/隔离裁决同样不跳变。涉及尺度或策略字段的全量换版不做校正，允许模型按新特征空间重新训练。`chamber_predict.assess_handover` 对外暴露同款分类与校正，供不落库的离线评估复用。
+
+### 3.5 作废批次隔离与当班出数门控
+撤回/回滚生效后，相关 `press_batch_commits` 行进入 `RETRACTED`/`ROLLED_BACK` 失效态：重放同一 `batch_key` 显式抛 `InvalidatedBatchError`（HTTP 409），核对单经 `list_valid_commits` 只呈现 `COMMITTED`/`HELD` 行。`chamber_predict.evaluate_eligibility` 每次实时扫描账本，将失效或 HELD 批次归属试样（`sample_batch_owner` 映射）拦截在出数链路外，其余通过校准与安全仲裁的试样照常出数，兼顾"当班等不起停报"与"未复核预测不得误报"。预测与门控的派生校准表仅存于容量受限 LRU，频繁换版下峰值内存不随版本数增长，回归阈值由 `anvil_fuzz.run_frequent_switch_stress` 守护。
 
 ## 4. 二期演进预留接缝
 

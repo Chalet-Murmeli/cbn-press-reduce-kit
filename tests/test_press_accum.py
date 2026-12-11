@@ -93,6 +93,36 @@ class TestPressAccum(unittest.TestCase):
         res = tight.apply_merged_gradient(self.state, _merged((-2.0, -2.0, -2.0, 0.0, 0.0)), recipe)
         self.assertLessEqual(res.next_state.weight_norm, 0.5 + 1e-12)
 
+    def test_baseline_handover_bias_preserves_raw_reading_prediction(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        weights = self.state.weights
+        bias = self.state.bias
+        next_recipe = dc_replace(
+            self.recipe,
+            version=2,
+            baseline_oil_mpa=84.0,
+            baseline_temp_k=1680.0,
+        )
+        adjusted_bias = self.svc.baseline_handover_bias(
+            self.recipe, weights, bias, next_recipe
+        )
+        raw = (80.0, 9.0, 1660.0, 2.9, 20.0)
+
+        def predict(r: SynthesisRecipe, b: float) -> float:
+            bases = r.baselines_tuple()
+            scales = r.scales_tuple()
+            features = [(raw[j] - bases[j]) / scales[j] for j in range(5)]
+            return b + sum(w * x for w, x in zip(weights, features))
+
+        self.assertAlmostEqual(
+            predict(self.recipe, bias), predict(next_recipe, adjusted_bias), places=12
+        )
+        carried = self.svc.carry_state_to_recipe(self.state, self.recipe, next_recipe)
+        self.assertEqual(carried.weights, weights)
+        self.assertEqual(carried.recipe_version, 2)
+        self.assertAlmostEqual(carried.bias, adjusted_bias, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

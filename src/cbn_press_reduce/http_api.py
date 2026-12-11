@@ -10,7 +10,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from cbn_press_reduce.anvil_ingest.service import AnvilIngestService
-from cbn_press_reduce.cycle_ledger.contracts import OptimisticLockError, RecipeMismatchError
+from cbn_press_reduce.cycle_ledger.contracts import (
+    InvalidatedBatchError,
+    OptimisticLockError,
+    RecipeMismatchError,
+)
 from cbn_press_reduce.cycle_ledger.service import CycleLedgerService
 from cbn_press_reduce.press_verify.service import PressVerifyService
 
@@ -21,6 +25,9 @@ ROUTE_SPEC: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/press/recipes", "description": "List synthesis recipe versions"},
     {"method": "POST", "path": "/api/press/rollback", "description": "Rollback or retract batch"},
     {"method": "GET", "path": "/api/press/verify", "description": "Fetch verification summary"},
+    {"method": "POST", "path": "/api/press/predict", "description": "Version-pinned chamber pressure predictions"},
+    {"method": "POST", "path": "/api/press/eligibility", "description": "Floor emit-eligibility gate for readings"},
+    {"method": "GET", "path": "/api/press/commits", "description": "List currently-effective commits only"},
 )
 
 
@@ -67,6 +74,26 @@ class PressApiApplication:
             audit = self.verify.get_verification_summary()
             return int(HTTPStatus.OK), audit.to_dict()
 
+        if verb == "GET" and path == "/api/press/commits":
+            from urllib.parse import parse_qs
+
+            query = parse_qs(urlparse(raw_path).query)
+            try:
+                limit = int(query.get("limit", ["50"])[0])
+            except ValueError:
+                return int(HTTPStatus.BAD_REQUEST), {"error": "limit must be an integer"}
+            commits = self.ledger.list_valid_commits(limit=max(1, min(limit, 1000)))
+            return int(HTTPStatus.OK), {
+                "count": len(commits),
+                "commits": [c.to_dict() for c in commits],
+            }
+
+        if verb == "POST" and path == "/api/press/predict":
+            return self._handle_predict(body)
+
+        if verb == "POST" and path == "/api/press/eligibility":
+            return self._handle_eligibility(body)
+
         if verb == "POST" and path == "/api/press/cycles":
             return self._handle_post_cycles(body)
 
@@ -91,6 +118,53 @@ class PressApiApplication:
         if not isinstance(parsed, dict):
             raise ValueError("JSON request payload must be an object")
         return parsed
+
+    def _handle_predict(
+        self, body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_json_body(body)
+            raw_readings = payload.get("readings")
+            if not isinstance(raw_readings, list) or not raw_readings:
+                return int(HTTPStatus.BAD_REQUEST), {"error": "readings must be a non-empty list"}
+            readings = self.ingest.parse_raw_records(raw_readings)
+            cutoff_raw = payload.get("cutoff_ts")
+            cutoff_ts = int(cutoff_raw) if cutoff_raw is not None else None
+            micro_batch_size = int(payload.get("micro_batch_size", 8))
+            result = self.verify.predictor.predict_batch(
+                readings,
+                cutoff_ts=cutoff_ts,
+                micro_batch_size=micro_batch_size,
+            )
+            return int(HTTPStatus.OK), result.to_dict()
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
+
+    def _handle_eligibility(
+        self, body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_json_body(body)
+            raw_readings = payload.get("readings")
+            if not isinstance(raw_readings, list) or not raw_readings:
+                return int(HTTPStatus.BAD_REQUEST), {"error": "readings must be a non-empty list"}
+            readings = self.ingest.parse_raw_records(raw_readings)
+            cutoff_raw = payload.get("cutoff_ts")
+            cutoff_ts = int(cutoff_raw) if cutoff_raw is not None else None
+            held = frozenset(str(k) for k in payload.get("held_batch_keys", ()))
+            invalid = frozenset(str(k) for k in payload.get("invalid_batch_keys", ()))
+            owner_raw = payload.get("sample_batch_owner", {})
+            owner = {str(k): str(v) for k, v in dict(owner_raw).items()} if isinstance(owner_raw, dict) else {}
+            result = self.verify.predictor.evaluate_eligibility(
+                readings,
+                cutoff_ts=cutoff_ts,
+                held_batch_keys=held,
+                invalid_batch_keys=invalid,
+                sample_batch_owner=owner,
+            )
+            return int(HTTPStatus.OK), result.to_dict()
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
 
     def _handle_post_cycles(
         self, body: bytes | dict[str, Any] | None
@@ -118,7 +192,7 @@ class PressApiApplication:
             return status_code, result.to_dict()
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
-        except (OptimisticLockError, RecipeMismatchError) as exc:
+        except (OptimisticLockError, RecipeMismatchError, InvalidatedBatchError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": str(exc)}
 
     def _handle_post_rollback(

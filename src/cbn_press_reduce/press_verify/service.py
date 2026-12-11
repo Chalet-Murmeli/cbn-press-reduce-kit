@@ -8,8 +8,13 @@ from typing import Sequence
 from cbn_press_reduce.anvil_ingest.contracts import AnvilReading, IngestPolicy
 from cbn_press_reduce.anvil_ingest.service import AnvilIngestService
 from cbn_press_reduce.cell_calibrate.service import CellCalibrateService
+from cbn_press_reduce.chamber_predict.service import ChamberPredictService
 from cbn_press_reduce.chamber_shield.service import ChamberShieldService
-from cbn_press_reduce.cycle_ledger.contracts import AnvilCheckpoint, SynthesisRecipe
+from cbn_press_reduce.cycle_ledger.contracts import (
+    AnvilCheckpoint,
+    InvalidatedBatchError,
+    SynthesisRecipe,
+)
 from cbn_press_reduce.cycle_ledger.service import CycleLedgerService
 from cbn_press_reduce.hex_merge.service import HexMergeService
 from cbn_press_reduce.press_accum.contracts import PressModelState
@@ -34,6 +39,7 @@ class PressVerifyService:
         shield: ChamberShieldService | None = None,
         merger: HexMergeService | None = None,
         accum: PressAccumService | None = None,
+        predictor: ChamberPredictService | None = None,
     ) -> None:
         self._ledger = ledger
         self._policy = policy or VerifyPolicy()
@@ -42,6 +48,14 @@ class PressVerifyService:
         self._shield = shield or ChamberShieldService()
         self._merger = merger or HexMergeService()
         self._accum = accum or PressAccumService(merger=self._merger)
+        self._predictor = predictor or ChamberPredictService(
+            ledger=ledger, ingest=self._ingest, calibrate=self._calibrate, shield=self._shield
+        )
+
+    @property
+    def predictor(self) -> ChamberPredictService:
+        """Expose the version-pinned prediction and eligibility gate service."""
+        return self._predictor
 
     def _evaluate_hold_conditions(
         self, max_diff: float, active_in: int, faults: int, quarantined: int, usable: int, loss: float
@@ -116,6 +130,12 @@ class PressVerifyService:
 
         existing = self._ledger.get_commit(batch_key)
         if existing is not None:
+            if existing.status in ("RETRACTED", "ROLLED_BACK"):
+                # 核对单只认恢复后的配方：作废批次的重放必须失败而不是静默回放旧结果。
+                raise InvalidatedBatchError(
+                    f"batch_key {batch_key} is {existing.status}; resubmit under a new batch_key "
+                    "against the restored recipe"
+                )
             latest_ckpt = self._ledger.get_latest_checkpoint()
             return self._build_result(
                 existing, latest_ckpt, True, existing.active_count, existing.blank_count,
@@ -168,17 +188,22 @@ class PressVerifyService:
         )
 
     def get_verification_summary(self) -> PressCommitAudit:
-        """Compute aggregate verification telemetry and checkpoint checksum status."""
+        """Compute aggregate verification telemetry over currently-effective commits only.
+
+        Retracted and rolled-back batches stay visible as counters but never contribute to the
+        max-deviation checklist, so the floor checklist recognizes the restored recipe alone.
+        """
         snap = self._ledger.get_snapshot()
-        commits = self._ledger.list_commits(limit=1000)
+        valid_commits = self._ledger.list_valid_commits(limit=1000)
+        all_commits = self._ledger.list_commits(limit=1000)
         latest = snap.latest_checkpoint
         return PressCommitAudit(
-            total_commits=len(commits),
+            total_commits=len(all_commits),
             committed_count=snap.committed_batches,
             held_count=snap.held_batches,
             retracted_count=snap.retracted_batches,
             rolled_back_count=snap.rolled_back_batches,
-            max_observed_deviation=max((c.max_deviation for c in commits), default=0.0),
+            max_observed_deviation=max((c.max_deviation for c in valid_commits), default=0.0),
             latest_ckpt_id=latest.ckpt_id,
             latest_checksum_valid=self.verify_checkpoint_checksum(latest),
             active_recipe_id=snap.active_recipe.recipe_id,

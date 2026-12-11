@@ -35,7 +35,7 @@ class ChamberShieldService:
             )
             return sample, decision
 
-        ref_mpa = recipe.baseline_oil_mpa
+        ref_mpa = recipe.shield_reference_oil_mpa
         limit_delta = max(recipe.overpressure_delta_mpa, 1e-6)
         max_safe = recipe.max_safe_oil_mpa
         oil = sample.oil_pressure_mpa
